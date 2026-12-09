@@ -122,6 +122,47 @@ export class FolderAndFilenameManagement {
         };
     }
 
+    /**
+     * Plan a destination for an existing file without the import flow's
+     * reuse/increment conflict policy. The caller must check the destination
+     * again immediately before moving the file.
+     */
+    async planExistingImageDestination(
+        file: File,
+        activeFile: TFile,
+        selectedFilenamePreset: FilenamePreset,
+        selectedFolderPreset: FolderPreset,
+        extension: string
+    ): Promise<string> {
+        const template = selectedFolderPreset?.customTemplate?.replace(/\\/g, "/") ?? "";
+        if (template.split("/").some(part => part === "." || part === "..")) {
+            throw new Error("Invalid image destination.");
+        }
+        this.validateTemplates(file, activeFile, selectedFilenamePreset, selectedFolderPreset);
+        const folder = await this.getDestinationDirectory(selectedFolderPreset, file, activeFile);
+        const name = this.shouldSkipRename(file.name, selectedFilenamePreset)
+            ? file.name.substring(0, file.name.lastIndexOf("."))
+            : await this.generateNewFilename(selectedFilenamePreset, file, activeFile);
+
+        // Reject traversal and absolute paths before normalizePath can hide them.
+        const parts = folder.replace(/\\/g, "/").split("/");
+        if (/^[A-Za-z]:|^\/\//.test(folder) || parts.some(part => part === "." || part === "..") ||
+            /[:\0]/.test(folder) || !name || /[/\\:\0]/.test(name) ||
+            !/^[A-Za-z0-9]+$/.test(extension)) {
+            throw new Error("Invalid image destination.");
+        }
+        return this.combinePath(folder, `${name}.${extension}`);
+    }
+
+    /** Existing files must never inherit the import flow's overwrite/reuse policy. */
+    async existingImageDestinationIsAvailable(sourcePath: string, targetPath: string): Promise<boolean> {
+        if (sourcePath === targetPath) return true;
+        if (sourcePath.toLowerCase() === targetPath.toLowerCase()) return false;
+        if (this.app.vault.getAllLoadedFiles().some(file => file.path.toLowerCase() === targetPath.toLowerCase())) return false;
+        if (this.app.vault.getAbstractFileByPath(targetPath)) return false;
+        return !(await this.app.vault.adapter.exists(targetPath));
+    }
+
     private async getDestinationDirectory(
         selectedFolderPreset: FolderPreset,
         file: File,

@@ -7,11 +7,14 @@ import {
     ImageProcessor,
 } from './ImageProcessor';
 import { FolderAndFilenameManagement } from "./FolderAndFilenameManagement";
+import { resolveSettingsForNote } from "./FolderPresetRules";
+import { getVaultConfigBoolean } from "./utils/vaultConfig";
 import {
     KeepOriginalReason,
     RevertPolicy,
     getRevertPolicy,
     getSelectedConversionPreset,
+    isInOutputFormat,
     reasonToKeepOriginal,
 } from "./utils/keepOriginal";
 
@@ -33,6 +36,12 @@ type BatchOutputFormat = 'WEBP' | 'JPEG' | 'PNG' | 'ORIGINAL';
 /** How many images a run left unchanged, for each reason. */
 type KeptOriginals = Record<KeepOriginalReason, number>;
 
+export interface NoteImagePathPlan {
+    source: string;
+    originalTarget?: string;
+    convertedTarget?: string;
+    reason?: string;
+}
 
 export class BatchImageProcessor {
     constructor(
@@ -98,7 +107,12 @@ export class BatchImageProcessor {
         }
     }
 
-    async processImagesInNote(noteFile: TFile): Promise<void> {
+    async processImagesInNote(noteFile: TFile, applyPathPresets = false, plan?: NoteImagePathPlan[]): Promise<void> {
+
+        if (applyPathPresets) {
+            await this.processNoteWithPathPresets(noteFile, plan);
+            return;
+        }
 
         try {
             const {
@@ -301,6 +315,203 @@ export class BatchImageProcessor {
 
 
 
+    /**
+     * Organize only images whose references can be protected by Obsidian's
+     * automatic link updates. Canvas and shared references are deliberately
+     * excluded until their update and rollback behavior is verified.
+     */
+    private async processNoteWithPathPresets(noteFile: TFile, plan?: NoteImagePathPlan[]): Promise<void> {
+        if (noteFile.extension !== 'md') {
+            new Notice('Preset organization currently skips Canvas notes to protect their links.');
+            return;
+        }
+        if (!getVaultConfigBoolean(this.app, 'alwaysUpdateLinks')) {
+            new Notice('Preset organization requires automatic internal link updates.');
+            return;
+        }
+        const { settings } = this.plugin;
+        const resolved = resolveSettingsForNote(settings, noteFile.path);
+        const folder = resolved.folderPresets.find(preset => preset.name === resolved.selectedFolderPreset);
+        const filename = resolved.filenamePresets.find(preset => preset.name === resolved.selectedFilenamePreset);
+        if (!folder || !filename) {
+            new Notice('The selected folder or filename preset is unavailable.');
+            return;
+        }
+        const skipFormats = settings.ProcessCurrentNoteSkipFormats.toLowerCase().split(',').map(format => format.trim());
+        const links = this.app.metadataCache.resolvedLinks;
+        const files = this.getLinkedImageFiles(noteFile);
+        const canvasFiles = this.app.vault.getFiles().filter(file => file.extension === 'canvas');
+        // Do not rely on Canvas being indexed as Markdown by metadataCache.
+        let canvasContents: unknown[];
+        try {
+            canvasContents = await Promise.all(canvasFiles.map(async file => JSON.parse(await this.app.vault.read(file)) as unknown));
+        } catch {
+            new Notice('Could not inspect Canvas references; preset organization was skipped.');
+            return;
+        }
+        const policy = this.getRevertPolicy();
+        for (const image of files) {
+            const oldPath = image.path;
+            const entry = plan?.find(item => item.source === oldPath);
+            if (plan && (!entry || entry.reason)) {
+                new Notice(`Skipped "${oldPath}": ${entry?.reason ?? 'not included in preview'}.`);
+                continue;
+            }
+            if (skipFormats.includes(image.extension.toLowerCase()) ||
+                this.folderAndFilenameManagement.matchesPathPatterns(oldPath, settings.ProcessCurrentNoteIgnoreFolders ?? '') ||
+                this.folderAndFilenameManagement.matchesPatterns(image.name, settings.neverProcessFilenames ?? '')) continue;
+            if (Object.entries(links).some(([path, refs]) => path !== noteFile.path && !!refs[oldPath]) ||
+                canvasContents.some(content => this.containsCanvasPath(content, oldPath))) {
+                new Notice(`Skipped "${oldPath}": shared or Canvas references need verification.`);
+                continue;
+            }
+            let renamed = false;
+            let original: ArrayBuffer | undefined;
+            let writeAttempted = false;
+            try {
+                original = await this.app.vault.readBinary(image);
+                const input = new File([original], image.name, { type: `image/${image.extension}` });
+                const targetFormat = settings.ProcessCurrentNoteconvertTo.toLowerCase();
+                const skipEncoding = (settings.ProcessCurrentNoteskipImagesInTargetFormat &&
+                    (targetFormat === 'disabled' || targetFormat === image.extension.toLowerCase())) ||
+                    (targetFormat === 'disabled' && settings.ProcessCurrentNotequality === 1 &&
+                        settings.ProcessCurrentNoteResizeModalresizeMode === 'None');
+                let bytes: ArrayBuffer | null = null;
+                let { extension } = image;
+                if (!skipEncoding) {
+                    const output = this.toOutputFormat(targetFormat);
+                    const converted = await this.imageProcessor.processImage(
+                        input, output, settings.ProcessCurrentNotequality, 1,
+                        settings.ProcessCurrentNoteResizeModalresizeMode as ResizeMode,
+                        settings.ProcessCurrentNoteresizeModaldesiredWidth,
+                        settings.ProcessCurrentNoteresizeModaldesiredHeight,
+                        settings.ProcessCurrentNoteresizeModaldesiredLength,
+                        settings.ProcessCurrentNoteEnlargeOrReduce as EnlargeReduce,
+                        settings.allowLargerFiles, undefined, settings
+                    );
+                    if (!reasonToKeepOriginal(original.byteLength, converted, output, policy)) {
+                        const originalFormat = image.extension.toLowerCase() === 'jpg' || image.extension.toLowerCase() === 'jpeg'
+                            ? 'JPEG' : image.extension.toUpperCase();
+                        if (output !== 'ORIGINAL' || isInOutputFormat(converted, originalFormat as BatchOutputFormat)) {
+                            bytes = converted;
+                            if (output !== 'ORIGINAL') extension = targetFormat;
+                        }
+                    }
+                }
+                const target = entry
+                    ? (extension.toLowerCase() === image.extension.toLowerCase() ? entry.originalTarget : entry.convertedTarget)
+                    : await this.folderAndFilenameManagement.planExistingImageDestination(input, noteFile, filename, folder, extension);
+                if (!target) throw new Error('No matching preview target; reopen the dialog.');
+                if (!await this.folderAndFilenameManagement.existingImageDestinationIsAvailable(oldPath, target)) {
+                    new Notice(`Skipped "${oldPath}": destination "${target}" already exists.`);
+                    continue;
+                }
+                if (oldPath !== target) {
+                    const parent = target.includes('/') ? target.substring(0, target.lastIndexOf('/')) : '';
+                    if (parent) await this.folderAndFilenameManagement.ensureFolderExists(parent);
+                    // A destination may have appeared while the directory was created.
+                    if (!await this.folderAndFilenameManagement.existingImageDestinationIsAvailable(oldPath, target)) {
+                        new Notice(`Skipped "${oldPath}": destination "${target}" already exists.`);
+                        continue;
+                    }
+                    await this.app.fileManager.renameFile(image, target);
+                    renamed = true;
+                }
+                if (bytes) {
+                    writeAttempted = true;
+                    await this.app.vault.modifyBinary(image, bytes);
+                }
+            } catch (error) {
+                if (writeAttempted && original) {
+                    try {
+                        await this.app.vault.modifyBinary(image, original);
+                    } catch (restoreError) {
+                        new Notice(`Could not restore image data at "${image.path}": ${this.getErrorMessage(restoreError)}`);
+                    }
+                }
+                if (renamed) {
+                    try {
+                        await this.app.fileManager.renameFile(image, oldPath);
+                    } catch (rollbackError) {
+                        new Notice(`Could not restore "${oldPath}": ${this.getErrorMessage(rollbackError)}`);
+                    }
+                }
+                new Notice(`Skipped "${oldPath}": ${this.getErrorMessage(error)}`);
+            }
+        }
+    }
+
+    private containsCanvasPath(value: unknown, path: string): boolean {
+        if (typeof value === 'string') return value === path;
+        if (Array.isArray(value)) return value.some(item => this.containsCanvasPath(item, path));
+        return typeof value === 'object' && value !== null &&
+            Object.values(value).some(item => this.containsCanvasPath(item, path));
+    }
+
+    /** Read-only plan, retained by the dialog so variable-based names do not change on submit. */
+    async previewNotePathPresets(noteFile: TFile): Promise<NoteImagePathPlan[]> {
+        const files = noteFile.extension === 'canvas'
+            ? await this.getImageFilesFromCanvas(noteFile)
+            : this.getLinkedImageFiles(noteFile);
+        const { settings } = this.plugin;
+        const resolved = resolveSettingsForNote(settings, noteFile.path);
+        const folder = resolved.folderPresets.find(preset => preset.name === resolved.selectedFolderPreset);
+        const filename = resolved.filenamePresets.find(preset => preset.name === resolved.selectedFilenamePreset);
+        let canvas: unknown[];
+        try {
+            canvas = await Promise.all(this.app.vault.getFiles().filter(file => file.extension === 'canvas')
+                .map(async file => JSON.parse(await this.app.vault.read(file)) as unknown));
+        } catch {
+            return files.map(file => ({ source: file.path, reason: 'Canvas references could not be checked' }));
+        }
+        const plans: NoteImagePathPlan[] = [];
+        const reserved = new Set<string>();
+        const skipFormats = settings.ProcessCurrentNoteSkipFormats.toLowerCase().split(',').map(format => format.trim());
+        for (const image of files) {
+            const source = image.path;
+            const item: NoteImagePathPlan = { source };
+            plans.push(item);
+            if (skipFormats.includes(image.extension.toLowerCase()) ||
+                this.folderAndFilenameManagement.matchesPathPatterns(source, settings.ProcessCurrentNoteIgnoreFolders ?? '') ||
+                this.folderAndFilenameManagement.matchesPatterns(image.name, settings.neverProcessFilenames ?? '')) {
+                item.reason = 'ignored by exclusion settings';
+            } else if (noteFile.extension !== 'md') {
+                item.reason = 'Canvas note references are not verified';
+            } else if (!getVaultConfigBoolean(this.app, 'alwaysUpdateLinks')) {
+                item.reason = 'automatic link updates are disabled';
+            } else if (!folder || !filename) {
+                item.reason = 'selected folder or filename preset is unavailable';
+            } else if (Object.entries(this.app.metadataCache.resolvedLinks).some(([path, refs]) => path !== noteFile.path && !!refs[source]) ||
+                canvas.some(content => this.containsCanvasPath(content, source))) {
+                item.reason = 'shared or Canvas reference';
+            } else {
+                try {
+                    const data = await this.app.vault.readBinary(image);
+                    const input = new File([data], image.name, { type: `image/${image.extension}` });
+                    item.originalTarget = await this.folderAndFilenameManagement.planExistingImageDestination(input, noteFile, filename, folder, image.extension);
+                    const format = settings.ProcessCurrentNoteconvertTo.toLowerCase();
+                    const skipEncoding = settings.ProcessCurrentNoteskipImagesInTargetFormat &&
+                        (format === 'disabled' || format === image.extension.toLowerCase());
+                    item.convertedTarget = format === 'disabled' || skipEncoding
+                        ? item.originalTarget
+                        : `${item.originalTarget.substring(0, item.originalTarget.lastIndexOf('.') + 1)}${format}`;
+                    const targets = [...new Set([item.originalTarget, item.convertedTarget])];
+                    for (const target of targets) {
+                        if (reserved.has(target.toLowerCase()) ||
+                            !await this.folderAndFilenameManagement.existingImageDestinationIsAvailable(source, target)) {
+                            item.reason = `destination already exists or is reserved: ${target}`;
+                            break;
+                        }
+                    }
+                    if (!item.reason) targets.forEach(target => reserved.add(target.toLowerCase()));
+                } catch (error) {
+                    item.reason = this.getErrorMessage(error);
+                }
+            }
+        }
+        return plans;
+    }
+
     private async getImageFilesFromCanvas(canvasFile: TFile): Promise<TFile[]> {
         const canvasContent = await this.app.vault.read(canvasFile);
         const canvasData = JSON.parse(canvasContent) as CanvasData;
@@ -329,7 +540,7 @@ export class BatchImageProcessor {
 
     private getLinkedImageFiles(noteFile: TFile): TFile[] {
         const { resolvedLinks } = this.app.metadataCache;
-        const linksInCurrentNote = resolvedLinks[noteFile.path];
+        const linksInCurrentNote = resolvedLinks[noteFile.path] ?? {};
 
         return Object.keys(linksInCurrentNote)
             .map(link => this.app.vault.getAbstractFileByPath(link))

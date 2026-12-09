@@ -122,6 +122,35 @@ describe('makeObsidianAppResourcePath', () => {
   });
 });
 
+describe('planning an existing image destination', () => {
+  it('uses the requested extension without import conflict resolution', async () => {
+    const { ffm } = makeDepsDest();
+    const conflict = vi.spyOn(ffm, 'handleNameConflicts');
+    const file = new File(['image'], 'photo.png', { type: 'image/png' });
+    const note = fakeTFile({ path: 'notes/n.md' });
+    const folder: FolderPreset = { name: 'Root', type: 'ROOT' };
+    const name: FilenamePreset = { name: 'Original', skipRenamePatterns: '', conflictResolution: 'increment' };
+    expect(await ffm.planExistingImageDestination(file, note, name, folder, 'webp')).toBe('photo.webp');
+    expect(conflict).not.toHaveBeenCalled();
+  });
+
+  it('rejects traversal in a resolved folder before normalizing it', async () => {
+    const { ffm } = makeDepsDest();
+    const file = new File(['image'], 'photo.png', { type: 'image/png' });
+    const note = fakeTFile({ path: 'notes/n.md' });
+    const folder: FolderPreset = { name: 'Unsafe', type: 'CUSTOM', customTemplate: '../outside' };
+    const name: FilenamePreset = { name: 'Original', skipRenamePatterns: '', conflictResolution: 'reuse' };
+    await expect(ffm.planExistingImageDestination(file, note, name, folder, 'png')).rejects.toThrow('Invalid image destination');
+  });
+
+  it('treats the source as itself but refuses a destination present on disk', async () => {
+    const { ffm, app } = makeDepsDest();
+    app.vault.adapter.exists = vi.fn(async () => true);
+    expect(await ffm.existingImageDestinationIsAvailable('images/a.png', 'images/a.png')).toBe(true);
+    expect(await ffm.existingImageDestinationIsAvailable('images/a.png', 'images/b.png')).toBe(false);
+  });
+});
+
 
 // -------------------- Generic FFM helper --------------------
 function makeFFMGeneric() {

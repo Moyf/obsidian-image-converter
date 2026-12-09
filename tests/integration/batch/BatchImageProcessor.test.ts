@@ -90,6 +90,131 @@ describe('BatchImageProcessor orchestration', () => {
     };
   });
 
+  it('organizes with note presets without encoding when enabled', async () => {
+    app.metadataCache.resolvedLinks[note.path] = { [imgA.path]: 1 };
+    app.vault.getConfig = vi.fn(() => true);
+    Object.assign(plugin.settings, {
+      ProcessCurrentNoteconvertTo: 'disabled',
+      ProcessCurrentNotequality: 1,
+      ProcessCurrentNoteskipImagesInTargetFormat: false,
+      selectedFolderPreset: 'Folder',
+      selectedFilenamePreset: 'Name',
+      folderPresets: [{ name: 'Folder', type: 'ROOT' }],
+      filenamePresets: [{ name: 'Name', skipRenamePatterns: '', conflictResolution: 'reuse' }],
+    });
+    Object.assign(folderAndFilenameManagement, {
+      matchesPathPatterns: vi.fn(() => false),
+      matchesPatterns: vi.fn(() => false),
+      planExistingImageDestination: vi.fn(async () => 'renamed.png'),
+      existingImageDestinationIsAvailable: vi.fn(async () => true),
+    });
+    const processor = new BatchImageProcessor(app, plugin, imageProcessor, folderAndFilenameManagement);
+    await processor.processImagesInNote(note, true);
+    expect(app.fileManager.renameFile).toHaveBeenCalledWith(imgA, 'renamed.png');
+    expect(imageProcessor.processImage).not.toHaveBeenCalled();
+    expect(app.vault.modifyBinary).not.toHaveBeenCalled();
+  });
+
+  it('uses the old conversion path when preset organization is disabled', async () => {
+    app.metadataCache.resolvedLinks[note.path] = { [imgA.path]: 1 };
+    folderAndFilenameManagement.planExistingImageDestination = vi.fn();
+    const processor = new BatchImageProcessor(app, plugin, imageProcessor, folderAndFilenameManagement);
+    await processor.processImagesInNote(note, false);
+    expect(imageProcessor.processImage).toHaveBeenCalled();
+    expect(app.fileManager.renameFile).toHaveBeenCalledWith(imgA, 'images/a.webp');
+    expect(folderAndFilenameManagement.planExistingImageDestination).not.toHaveBeenCalled();
+  });
+
+  it('skips shared images and existing destination paths', async () => {
+    app.metadataCache.resolvedLinks[note.path] = { [imgA.path]: 1, [imgB.path]: 1 };
+    app.metadataCache.resolvedLinks['other.md'] = { [imgA.path]: 1 };
+    app.vault.getConfig = vi.fn(() => true);
+    Object.assign(plugin.settings, {
+      ProcessCurrentNoteconvertTo: 'disabled', ProcessCurrentNotequality: 1,
+      selectedFolderPreset: 'Folder', selectedFilenamePreset: 'Name',
+      folderPresets: [{ name: 'Folder', type: 'ROOT' }],
+      filenamePresets: [{ name: 'Name', skipRenamePatterns: '', conflictResolution: 'reuse' }],
+    });
+    Object.assign(folderAndFilenameManagement, {
+      matchesPathPatterns: vi.fn(() => false), matchesPatterns: vi.fn(() => false),
+      planExistingImageDestination: vi.fn(async () => 'occupied.jpg'),
+      existingImageDestinationIsAvailable: vi.fn(async () => false),
+    });
+    await new BatchImageProcessor(app, plugin, imageProcessor, folderAndFilenameManagement).processImagesInNote(note, true);
+    expect(folderAndFilenameManagement.planExistingImageDestination).toHaveBeenCalledTimes(1);
+    expect(app.fileManager.renameFile).not.toHaveBeenCalled();
+    expect(app.vault.modifyBinary).not.toHaveBeenCalled();
+  });
+
+  it('uses the previewed target rather than recalculating a dynamic filename', async () => {
+    app.metadataCache.resolvedLinks[note.path] = { [imgA.path]: 1 };
+    app.vault.getConfig = vi.fn(() => true);
+    Object.assign(plugin.settings, {
+      ProcessCurrentNoteconvertTo: 'disabled', ProcessCurrentNotequality: 1,
+      ProcessCurrentNoteskipImagesInTargetFormat: false,
+      selectedFolderPreset: 'Folder', selectedFilenamePreset: 'Name',
+      folderPresets: [{ name: 'Folder', type: 'ROOT' }],
+      filenamePresets: [{ name: 'Name', skipRenamePatterns: '', conflictResolution: 'reuse' }],
+    });
+    Object.assign(folderAndFilenameManagement, {
+      matchesPathPatterns: vi.fn(() => false), matchesPatterns: vi.fn(() => false),
+      planExistingImageDestination: vi.fn().mockResolvedValueOnce('first.png').mockResolvedValue('later.png'),
+      existingImageDestinationIsAvailable: vi.fn(async () => true),
+    });
+    const processor = new BatchImageProcessor(app, plugin, imageProcessor, folderAndFilenameManagement);
+    const plan = await processor.previewNotePathPresets(note);
+    expect(plan[0].originalTarget).toBe('first.png');
+    expect(app.vault.createFolder).not.toHaveBeenCalled();
+    await processor.processImagesInNote(note, true, plan);
+    expect(app.fileManager.renameFile).toHaveBeenCalledWith(imgA, 'first.png');
+    expect(folderAndFilenameManagement.planExistingImageDestination).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses fileManager to update a normal note link when organizing', async () => {
+    app.metadataCache.resolvedLinks[note.path] = { [imgA.path]: 1 };
+    app.vault.getConfig = vi.fn(() => true);
+    await app.vault.modify(note, '![[images/a.png|caption]]');
+    app.fileManager.renameFile = vi.fn(async (file: any, target: string) => {
+      await app.vault.rename(file, target);
+      await app.vault.modify(note, `![[${target}|caption]]`);
+    });
+    Object.assign(plugin.settings, {
+      ProcessCurrentNoteconvertTo: 'disabled', ProcessCurrentNotequality: 1,
+      ProcessCurrentNoteskipImagesInTargetFormat: false,
+      selectedFolderPreset: 'Folder', selectedFilenamePreset: 'Name',
+      folderPresets: [{ name: 'Folder', type: 'ROOT' }],
+      filenamePresets: [{ name: 'Name', skipRenamePatterns: '', conflictResolution: 'reuse' }],
+    });
+    Object.assign(folderAndFilenameManagement, {
+      matchesPathPatterns: vi.fn(() => false), matchesPatterns: vi.fn(() => false),
+      planExistingImageDestination: vi.fn(async () => 'renamed.png'),
+      existingImageDestinationIsAvailable: vi.fn(async () => true),
+    });
+    await new BatchImageProcessor(app, plugin, imageProcessor, folderAndFilenameManagement).processImagesInNote(note, true);
+    expect(await app.vault.read(note)).toBe('![[renamed.png|caption]]');
+  });
+
+  it('restores the original path and bytes when the converted write fails', async () => {
+    app.metadataCache.resolvedLinks[note.path] = { [imgA.path]: 1 };
+    app.vault.getConfig = vi.fn(() => true);
+    Object.assign(plugin.settings, {
+      selectedFolderPreset: 'Folder', selectedFilenamePreset: 'Name',
+      folderPresets: [{ name: 'Folder', type: 'ROOT' }],
+      filenamePresets: [{ name: 'Name', skipRenamePatterns: '', conflictResolution: 'reuse' }],
+    });
+    Object.assign(folderAndFilenameManagement, {
+      matchesPathPatterns: vi.fn(() => false), matchesPatterns: vi.fn(() => false),
+      planExistingImageDestination: vi.fn(async () => 'moved.webp'),
+      existingImageDestinationIsAvailable: vi.fn(async () => true),
+    });
+    app.vault.modifyBinary.mockRejectedValueOnce(new Error('write failed'));
+    const processor = new BatchImageProcessor(app, plugin, imageProcessor, folderAndFilenameManagement);
+    await processor.processImagesInNote(note, true);
+    expect(imgA.path).toBe('images/a.png');
+    expect(app.vault.modifyBinary).toHaveBeenCalledTimes(2);
+    expect(app.fileManager.renameFile).toHaveBeenCalledTimes(2);
+  });
+
   it('4.2 Single file: processes, renames when format differs, writes, and updates links', async () => {
     // Only link one image
     app.metadataCache.resolvedLinks[note.path] = { [imgA.path]: 1 };

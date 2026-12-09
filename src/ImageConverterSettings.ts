@@ -191,6 +191,7 @@ export interface ImageConverterSettings {
     ProcessCurrentNoteEnlargeOrReduce: 'Always' | 'Reduce' | 'Enlarge';
     ProcessCurrentNoteSkipFormats: string;
     ProcessCurrentNoteIgnoreFolders: string;
+    ProcessCurrentNoteApplyPathPresets: boolean;
 
     ProcessAllVaultconvertTo: string;
     ProcessAllVaultquality: number;
@@ -381,6 +382,7 @@ export const DEFAULT_SETTINGS: ImageConverterSettings = {
     ProcessCurrentNoteEnlargeOrReduce: 'Always',
     ProcessCurrentNoteSkipFormats: 'tif,tiff,heic',
     ProcessCurrentNoteIgnoreFolders: '',
+    ProcessCurrentNoteApplyPathPresets: true,
 
     ProcessAllVaultconvertTo: "disabled",
     ProcessAllVaultquality: 0.75,

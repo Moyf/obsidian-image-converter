@@ -21,6 +21,27 @@ async function makePlugin(app: App) {
 }
 
 describe('ProcessCurrentNote discovery and counts (Phase 7: 9.1–9.8 subset)', () => {
+  it('does not replace a newer preview with an older asynchronous result', async () => {
+    const note = fakeTFile({ path: 'notes/n.md' });
+    const app = fakeApp({ vault: fakeVault({ files: [note] }) }) as any;
+    const plugin = await makePlugin(app);
+    let finishFirst!: (value: any[]) => void;
+    const first = new Promise<any[]>(resolve => { finishFirst = resolve; });
+    const processor = {
+      previewNotePathPresets: vi.fn().mockReturnValueOnce(first).mockResolvedValueOnce([
+        { source: 'new.png', originalTarget: 'new-target.png', convertedTarget: 'new-target.png' }
+      ])
+    } as unknown as BatchImageProcessor;
+    const modal = new ProcessCurrentNote(app, plugin, note, processor) as any;
+    modal.pathPreview = modal.contentEl.createDiv();
+    const pending = modal.updatePathPreview();
+    await modal.updatePathPreview();
+    finishFirst([{ source: 'old.png', originalTarget: 'old-target.png', convertedTarget: 'old-target.png' }]);
+    await pending;
+    expect(modal.pathPreview.textContent).toContain('new-target.png');
+    expect(modal.pathPreview.textContent).not.toContain('old-target.png');
+  });
+
   it('Counts markdown and canvas-linked images; applies skip rules', async () => {
     // Files
     const note = fakeTFile({ path: 'notes/n.md' });
@@ -45,6 +66,7 @@ describe('ProcessCurrentNote discovery and counts (Phase 7: 9.1–9.8 subset)', 
     };
     // Skip target format = jpg, and skipFormats includes gif
     plugin.settings.ProcessCurrentNoteconvertTo = 'jpg';
+    plugin.settings.ProcessCurrentNoteApplyPathPresets = false;
     plugin.settings.ProcessCurrentNoteskipImagesInTargetFormat = true;
     plugin.settings.ProcessCurrentNoteSkipFormats = 'gif';
     plugin.settings.ProcessCurrentNoteIgnoreFolders = 'attachments/**';
@@ -197,6 +219,7 @@ describe('ProcessCurrentNote discovery and counts (Phase 7: 9.1–9.8 subset)', 
     const app = fakeApp({ vault, metadataCache: { resolvedLinks: { [note.path]: { [imgFile.path]: 1 } } as any } }) as any;
 
     const plugin = await makePlugin(app as any);
+    plugin.settings.ProcessCurrentNoteApplyPathPresets = false;
     (plugin as any).supportedImageFormats = { isSupported: vi.fn((_mime?: string, name?: string) => /\.(png|jpg|jpeg|webp)$/i.test(name || '')) };
 
     const processor = {

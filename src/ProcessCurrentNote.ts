@@ -16,7 +16,7 @@ import ImageConverterPlugin from './main';
 //     EnlargeReduce,
 // } from './ImageProcessor';
 
-import { BatchImageProcessor } from './BatchImageProcessor';
+import { BatchImageProcessor, type NoteImagePathPlan } from './BatchImageProcessor';
 import { CanvasData, CanvasNode } from './canvas-types';
 
 export class ProcessCurrentNote extends Modal {
@@ -36,6 +36,10 @@ export class ProcessCurrentNote extends Modal {
     skipFormatsSetting!: Setting;
     resizeModeSetting!: Setting;
     skipTargetFormatSetting!: Setting;
+    private pathPreview: HTMLDivElement | null = null;
+    private previewGeneration = 0;
+    private pathPlan: NoteImagePathPlan[] | null = null;
+    private previewSettings = '';
 
     constructor(
         app: App,
@@ -358,6 +362,18 @@ export class ProcessCurrentNote extends Modal {
 			);
 
 		// Initialize resize inputs
+		new Setting(settingsContainer)
+			.setName("Apply folder and filename presets")
+			.setDesc("Move and rename eligible images using the presets for this note. Conversion and resizing use the choices above. Shared images, Canvas notes and conflicting moves are skipped; automatic link updates must be enabled.")
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.ProcessCurrentNoteApplyPathPresets ?? true)
+				.onChange(async value => {
+					this.plugin.settings.ProcessCurrentNoteApplyPathPresets = value;
+					await this.plugin.saveSettings();
+					await this.updateImageCountsAndDisplay();
+				}));
+		this.pathPreview = settingsContainer.createDiv({ cls: "image-converter-path-preview" });
+
 		this.updateResizeInputVisibility(
 			this.plugin.settings.ProcessCurrentNoteResizeModalresizeMode,
 		);
@@ -372,6 +388,11 @@ export class ProcessCurrentNote extends Modal {
 		this.submitButton = new ButtonComponent(buttonContainer)
 			.setButtonText("Submit")
 			.onClick(async () => {
+				if ((this.plugin.settings.ProcessCurrentNoteApplyPathPresets ?? true) &&
+					(!this.pathPlan || this.previewSettings !== JSON.stringify(this.plugin.settings))) {
+					new Notice("Settings changed after the path preview. Reopen the dialog.");
+					return;
+				}
 				// Use async here
 				this.close();
 				if (
@@ -380,6 +401,8 @@ export class ProcessCurrentNote extends Modal {
 				) {
 					await this.batchImageProcessor.processImagesInNote(
 						this.activeFile,
+						this.plugin.settings.ProcessCurrentNoteApplyPathPresets ?? true,
+						this.pathPlan ?? undefined,
 					);
 					await this.refreshActiveNote();
 				} else {
@@ -389,6 +412,7 @@ export class ProcessCurrentNote extends Modal {
 					);
 				}
 			});
+		await this.updatePathPreview();
 	}
     
     private updateResizeInputVisibility(resizeMode: string): void {
@@ -557,6 +581,47 @@ export class ProcessCurrentNote extends Modal {
     private async updateImageCountsAndDisplay() {
         await this.updateImageCounts();
         this.updateCountDisplays();
+        await this.updatePathPreview();
+    }
+
+    private async updatePathPreview(): Promise<void> {
+        const generation = ++this.previewGeneration;
+        const container = this.pathPreview;
+        this.pathPlan = null;
+        if (!container) return;
+        container.empty();
+        if (!(this.plugin.settings.ProcessCurrentNoteApplyPathPresets ?? true)) {
+            container.hide();
+            this.submitButton?.setDisabled(false);
+            return;
+        }
+        container.show();
+        container.setText('Calculating path preview…');
+        this.submitButton?.setDisabled(true);
+        const settingsSnapshot = JSON.stringify(this.plugin.settings);
+        try {
+            const plan = await this.batchImageProcessor.previewNotePathPresets(this.activeFile);
+            if (generation !== this.previewGeneration) return;
+            if (settingsSnapshot !== JSON.stringify(this.plugin.settings)) {
+                container.setText('Settings changed during preview. Reopen the dialog to retry.');
+                return;
+            }
+            this.pathPlan = plan;
+            this.previewSettings = settingsSnapshot;
+            container.empty();
+            container.createDiv({ text: 'Path preview (up to 10 images)' });
+            for (const item of plan.slice(0, 10)) {
+                const result = item.reason ? `Skipped: ${item.reason}`
+                    : item.originalTarget === item.convertedTarget ? item.originalTarget
+                    : `${item.convertedTarget} (converted) / ${item.originalTarget} (original kept)`;
+                container.createDiv({ text: `${item.source} → ${result}` });
+            }
+            if (plan.length > 10) container.createDiv({ text: `And ${plan.length - 10} more images.` });
+            this.submitButton?.setDisabled(false);
+        } catch {
+            if (generation !== this.previewGeneration) return;
+            container.setText('Cannot calculate path preview. Reopen the dialog to retry.');
+        }
     }
 
     private async updateImageCounts() {
@@ -579,6 +644,7 @@ export class ProcessCurrentNote extends Modal {
             const images = this.getImagePathsFromCanvas(canvasData);
             this.imageCount = images.length;
             this.processedCount = images.filter(imagePath => {
+                if (this.plugin.settings.ProcessCurrentNoteApplyPathPresets ?? true) return false;
                 if (matchesIgnoreFolders(imagePath)) {
                     return false;
                 }
@@ -586,7 +652,7 @@ export class ProcessCurrentNote extends Modal {
                 if (!(imageFile instanceof TFile) || skipFormats.includes(imageFile.extension.toLowerCase())) {
                     return false; // Skip if not a TFile or in skipFormats
                 }
-                if (skipTargetFormat && imageFile.extension.toLowerCase() === targetFormat) {
+                if (!(this.plugin.settings.ProcessCurrentNoteApplyPathPresets ?? true) && skipTargetFormat && imageFile.extension.toLowerCase() === targetFormat) {
                     return false; // Skip if skipTargetFormat is true and the image is already in the target format
                 }
                 return true;
@@ -604,7 +670,7 @@ export class ProcessCurrentNote extends Modal {
                 if (skipFormats.includes(file.extension.toLowerCase())) {
                     return false;
                 }
-                if (skipTargetFormat && file.extension.toLowerCase() === targetFormat) {
+                if (!(this.plugin.settings.ProcessCurrentNoteApplyPathPresets ?? true) && skipTargetFormat && file.extension.toLowerCase() === targetFormat) {
                     return false;
                 }
                 return true;
@@ -681,6 +747,8 @@ export class ProcessCurrentNote extends Modal {
 
 
     onClose() {
+        this.previewGeneration++;
+        this.pathPreview = null;
         // Clear nullable UI elements
         this.enlargeReduceSettings = null;
         this.resizeInputSettings = null;
